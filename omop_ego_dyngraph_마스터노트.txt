@@ -1,0 +1,252 @@
+================================================================================
+[연구 흐름 정리 마스터 노트]
+온톨로지 기반 CGM 중심 동적 에고그래프 익일 급성 혈당 악화 예측 연구
+(CGM-OMOP Dynamic Ontology Ego-Network / DynamicOntologyEgoGNN)
+================================================================================
+대상 실험 폴더 : omop_ego_dyngraph_glycemic_risk
+원본 실험 레포 : https://github.com/ykm2207/ontology-cgm-egograph-nextday-risk
+작성 목적      : 실험의 핵심 개념 4기둥과 전체 파이프라인(Step 0 ~ Step 8)을
+                 처음부터 끝까지 시간 순서대로 이해하고 직접 재정리하며 공부하기 위함
+
+--------------------------------------------------------------------------------
+Part 1. 프레임워크 한 문장 정의 & 핵심 4기둥 개념 쉽게 이해하기
+--------------------------------------------------------------------------------
+
+[한 문장 정의]
+당일 24시간 연속혈당 파형을 압축한 '동결 파운데이션 모델(Frozen CGM-JEPA)'을 중심 앵커 노드로 두고,
+환자별로 실제 관측된 혈액검사와 보유 병력(OMOP 13종)만을 'W3C OWL/RDF 병태생리 온톨로지(37쌍)' 기반의
+무대치 가변 서브그래프로 구성한 뒤, '1층 곱셈형 시너지 메시지 패싱'과 '2층 차수 희석 방지 이중 집계
+(Dual-Readout)' 및 '적응형 게이트 결합'을 통해 당일 정상 혈당(TIR >= 70%) 뒤에 숨은 익일 급성 혈당 악화
+(Incident Deterioration: Day t+1 TIR < 70%)와 그 병태생리 원인을 동시에 예측·설명하는 프레임워크.
+
+1) 동결 생체신호 파운데이션 모델 중심 에고 앵커 (Frozen Biosignal FM Centered Ego-Anchor)
+   - 파운데이션 모델(CGM-JEPA): 대규모 연속혈당 파형을 자기지도학습으로 미리 익혀 둔 혈당 특화 인코더.
+     하루 288개(5분 간격) 혈당 시계열을 넣으면 파형 동역학을 96차원 특징 벡터로 압축해 줌.
+   - 동결(Frozen): 이 인코더의 가중치를 우리 데이터(2,231명)로 재학습하지 않고 얼려 둠(requires_grad=False).
+     과적합(암기)을 막아 일반화 성능을 지키고 학습·추론 속도를 극대화함.
+   - 중심 에고 앵커(Ego-Anchor): 주인공 노드('나 = Ego')를 한가운데 두고 주변 이웃('임상 인자 = Alter')이
+     둘러싼 별 모양 그래프. 오늘의 연속혈당(CGM)을 중심 기준점(Anchor)으로 두어, 표면적 정상 혈당 뒤에
+     기저 대사 취약성이 얼마나 숨어 있는지 주변 병원 기록으로부터 보고받아 최종 판단함.
+   - 코드 위치: src/embeddings/extract_cgm_jepa_full.py, src/models/ontology_ego_gnn.py (cgm_aligner, gate_net)
+   - 공부 키워드: Self-Supervised Learning (JEPA), Frozen Backbone / Probing, Ego-Network, Gated Residual
+
+2) W3C OWL/RDF 병태생리 유도 서브그래프 — 무대치 결측 불변 (Imputation-Free Induced Subgraph)
+   - W3C OWL/RDF 온톨로지: 13개 임상 변수를 무차별 전체 연결(13x12=156개 화살표)하면 무관한 변수끼리 섞여
+     과평활화(Over-smoothing)가 생김. 내분비 의학 근거가 있는 5종 관계(R1~R5), 37쌍만 국제 시맨틱 웹 표준
+     문법인 W3C RDF/OWL(.ttl) 파일로 엄격히 정의함.
+   - 유도 서브그래프(Induced Subgraph): 전체 13개 후보 노드 중 특정 환자에게 '실제 관측된 검사'와 '실제 보유한
+     병력(mh=1)' 노드만 남기고, 그 살아남은 노드들 사이에 원래 있던 온톨로지 선만 추려낸 개인별 부분 그래프.
+   - 무대치 결측 불변(Imputation-Free Missingness Invariance): 일반 MLP처럼 미검사 항목(NaN)을 전체 평균(0)으로
+     억지로 채우면(대치 왜곡) 미검사 고위험 환자가 '정상 평균 수치 환자'로 왜곡됨. 본 모델은 결측 노드를 그래프에서
+     물리적으로 통째로 지우므로 빈칸에 NaN이든 9999든 예측값이 비트 단위로 100% 동일하게 유지됨.
+   - 코드 위치: ontology/cardiometabolic_ego.ttl, src/ontology/rdf_ontology.py, src/dataset/dynamic_ontology_dataset.py
+   - 공부 키워드: RDF Triple (Subject-Predicate-Object), OWL, Induced Subgraph, Missing Not At Random (MNAR)
+
+3) 곱셈형 시너지 메시지 패싱 (Multiplicative / Hadamard Synergy Message Passing — Layer 1)
+   - 문제의식: 인슐린 수치 하나만 봐서는 위험 여부를 알 수 없음.
+     * 높은 인슐린 x 높은 혈당(Glucose) -> 말초 인슐린 저항성 (HOMA-IR 상승)
+     * 높은 인슐린 x 신장질환(RNL)     -> 콩팥 배설 지연으로 인한 혈당 급변 위험
+     표준 GAT/GATv2는 선형 변환(W * h_u)만 전달하므로 두 변수의 곱셈 시너지를 직접 계산하기 어려움.
+   - 해결책(아다마르 곱, 원소별 곱셈): 선형 전달항 옆에 송신 노드(h_u)와 수신 노드(h_v)의 원소별 곱셈 항을 추가함.
+     식: msg(u -> v) = W_V * h_u + GELU( (U_s * h_u) * (U_d * h_v) + U_e * edge_attr )
+   - 코드 위치: src/models/ontology_ego_gnn.py -> SynergisticGATv2Conv (171~173행)
+   - 공부 키워드: Message Passing Neural Network (MPNN), GATv2 (ICLR 2022), Hadamard Product, Bi-Interaction
+
+4) 차수 희석 방지 이중 집계 (Cardinality-Preserving Dual-Readout — Layer 2)
+   - 문제(차수 희석, Degree Dilution): 표준 Softmax 어텐션은 모든 이웃 가중치의 합을 무조건 1.0으로 맞춤.
+     * 단일 질환자(활성 노드 2개, 각 위험 10점): 0.5*10 + 0.5*10 = 10점 전달
+     * 중증 복합질환자(활성 노드 10개, 각 위험 10점): 10개 모두 0.1(1/10)씩 쪼개져 합쳐도 여전히 10점!
+     즉 동반질환이 많아질수록(차수 |V_b| 증가) 개별 위험 신호가 1/|V_b|로 물 타기(희석)되어 누적 중증도를 잃음.
+   - 해결책(Dual-Readout = Softmax 집중 + Sigmoid 부하 합산):
+     1. Softmax 판독기: 합을 1로 맞춰 '가장 결정적인 주범 인자'에 선택적으로 집중 (XAI 귀인에 최적)
+     2. Sigmoid 부하 판독기: 합을 1로 나누지 않고 각 활성 노드에 독립 스위치(0~1)를 곱해 그대로 합산(/sqrt(5) 스케일)
+        -> 병이 2개일 때보다 7개일 때 합산 신호가 실제로 커져 복합 유병 부하(Multimorbidity Burden)를 보존함.
+        (결측·배제 노드는 아예 합산 대상에서 빠져 정확히 0이 되므로 무대치 원칙 100% 유지)
+   - 코드 위치: src/models/ontology_ego_gnn.py -> DualEgoAggregationConv (231~355행)
+   - 공부 키워드: Graph Isomorphism Network (GIN, Sum vs Mean 구분력), Cardinality Preserved Attention (CPA)
+
+
+================================================================================
+Part 2. 실험 전체 흐름 시간순 마스터 정리 (Step 0 ~ Step 8)
+================================================================================
+
+[Step 0] 연구 출발점과 문제 정의 (무엇을 왜 푸는가?)
+1. 핵심 예측 타깃 (Incident Deterioration):
+   - 오늘 하루 혈당은 정상 범위(Day t TIR >= 70%)로 안정적인데, 내일 갑자기 혈당 조절이 무너지는
+     (Day t+1 TIR < 70%) '익일 신규 급성 악화' 사례를 사전 경보하는 문제.
+   - 주 평가지표: 불균형 데이터에서 양성 탐지 정밀도·재현율을 엄격히 평가하는 'Incident AUPRC'.
+2. 선행 워치 포함 실험(ego_gatv2_glycemic_risk)의 3대 한계 진단 및 재설계:
+   - (한계 1) 스마트워치 일평균 피처는 신호 대 잡음비(SNR)가 낮았고, 워치 착용률 + OMOP 완전성 필터 때문에
+     실제 유효 혈당 보유자 2,231명(17,309쌍) 중 34.5%(494명, 5,977쌍)가 버려지는 표본 선택 편향 발생
+     -> 해결: 워치 모달리티 완전 제거 + 자연 결측 환자 전수 수용.
+   - (한계 2) OMOP 13개 변수를 단일 노드로 뭉치면 워치 제거 시 'omop -> cgm' 엣지 1개만 남아 Softmax
+     어텐션이 항상 1.0으로 고정됨 -> 해결: 13개 개별 임상 노드로 분리.
+   - (한계 3) 1-Layer 스타그래프(13 OMOP -> CGM)는 임상 변수끼리 서로의 값을 모른 채 독립 보고함
+     -> 해결: OMOP끼리 먼저 병태생리 상호작용(Layer 1) 후 CGM으로 집계(Layer 2)하는 2-Layer 구조 도입.
+
+--------------------------------------------------------------------------------
+[Step 1] 원시 데이터 전처리 및 코호트 구축 (src/preprocess/build_full_cgm_cohort.py)
+1. 코호트 추출 (AI-READI v3.0.0):
+   - 참가자 임상 기관별 로컬 타임존(UW/UCSD: America/Los_Angeles, UAB: America/Chicago, 서머타임 보정)
+     자정~자정(00:00~24:00) 5분 그리드 288스텝으로 정렬.
+   - 유일한 포함 조건: 오늘(Day t)과 내일(Day t+1) 원시 CGM 유효 커버리지가 모두 >= 80% (40~400 mg/dL).
+   - 최종 코호트 규모: 총 2,231명 / 17,309쌍
+     * Train: 1,547명 (12,027쌍)
+     * Validation: 342명 (2,644쌍)
+     * Test: 342명 (2,638쌍) — 공식 환자 단위 분할 준수 (환자 중복 0%).
+2. 혈당 입력 처리 및 정답 라벨 생성:
+   - Day t 입력: 15분(3스텝) 이하의 단기 내부 결측만 선형 보간, 초과 구간은 미보간 유지.
+     당일 기초 통계 4종(day_t_mean, day_t_sd, day_t_cv, day_t_tir) 산출.
+   - Day t+1 타깃(y): 보간 없는 원시 CGM 기준 70~180 mg/dL 비율(TIR) < 70% 이면 y = 1 (양성률 13.62%).
+     Test 셋(2,638쌍) 중 당일 정상(Day t TIR >= 70%) 샘플은 2,098쌍이며 그중 익일 신규 악화 양성은 92건.
+3. OMOP 13개 임상 인자 추출 및 자연 결측 보존:
+   - 연속형 검사 5종: lab_hba1c, lab_glucose, lab_insulin, lab_c_peptide, lab_bmi
+   - 이진 병력 8종: mh_dm2, mh_obs, mh_clsh, mh_hbp, mh_rnl, mh_pdr, mh_mi, mh_strk
+   - 채혈 미시행(NaN) 및 문진 미상(777) 환자(전체 147명/1,135쌍, Test 양성률 무려 37.3%의 고위험군)를
+     제외하거나 평균 대치하지 않고 관측 마스크(omop_obs_mask)와 함께 그대로 보존.
+   - 누수 차단 정규화: 연속형 검사 5종의 StandardScaler는 오직 'Train 분할 내 실제 관측된 값'에서만 피팅(+-8 클리핑).
+
+--------------------------------------------------------------------------------
+[Step 2] 동결 파운데이션 모델(Frozen FM) 임베딩 추출 (src/embeddings/)
+1. extract_cgm_jepa_full.py:
+   - 사전학습된 연속혈당 FM 'CGM-JEPA' 가중치를 동결 로드하고 추출 전후 SHA-256 해시 불변성을 검증.
+   - 17,309개 Day t 파형에서 96차원 잠재 벡터를 추출하고 당일 통계 4종(4d)과 결합 -> 100차원 cgm_x 생성
+     (Train 분할 기준으로만 정규화).
+2. extract_mantis_v2_full.py (추가 백본 대조 실험용):
+   - 범용 시계열 FM 'MantisV2' 가중치를 동결 로드하여, 오직 Day t 내부 관측점만으로 경계 유지 선형 보간 후
+     256차원 CLS 임베딩 추출 및 Train 전용 정규화 수행 (미래 정보 누수 0%).
+
+--------------------------------------------------------------------------------
+[Step 3] W3C RDF/OWL 병태생리 온톨로지 로드 (ontology/cardiometabolic_ego.ttl, src/ontology/rdf_ontology.py)
+1. 의학 지식과 신경망 코드의 완전 분리:
+   - 모든 노드 정의, 도메인 축, 병태생리 엣지, 외래 결측 시나리오를 표준 Turtle(.ttl) 규격에서 파싱 및 무결성 검증.
+2. 5대 도메인 축 및 5종 병태생리 관계(R1~R5, 총 37쌍 = 양방향 74개 방향성 엣지):
+   - R1 베타세포 분비 예비능 및 HOMA 결합축 (5쌍): insulin, c_peptide, glucose, hba1c 간 결합
+   - R2 비만·지방독성·대사증후군 삼각축 (9쌍): bmi, obs, clsh, hbp, insulin 간 저항성 증폭
+   - R3 제2형 당뇨병 표현형 맥락축 (8쌍): dm2 유병 여부에 따른 혈당·호르몬·대사 지표 재해석
+   - R4 미세혈관 손상 및 신장 청소율축 (8쌍): dm2/hba1c <-> rnl/pdr, rnl <-> insulin/c_peptide (배설 지연)
+   - R5 대혈관 죽상동맥경화 심뇌혈관축 (7쌍): hbp/clsh/dm2 <-> mi/strk, mi <-> strk
+
+--------------------------------------------------------------------------------
+[Step 4] 무대치 가변 서브그래프 생성 및 동적 마스킹 (src/dataset/dynamic_ontology_dataset.py)
+1. 샘플별 유도 서브그래프(Induced Subgraph) 조립:
+   - 기본 제안 모드(Active-MH): 각 (환자, 날짜)마다 '관측된 검사(not NaN)' + '실제 유병 확인된 병력(mh == 1)'만
+     활성 노드로 살리고, 미보유(0) 및 결측(NaN, 777)은 모든 연결 엣지와 함께 물리적으로 제거 (평균 ~7개 노드).
+   - 양 끝 노드가 모두 활성 상태인 온톨로지 선만 Layer-1 엣지로 생성, 활성 노드 -> CGM만 Layer-2 엣지로 생성.
+2. 학습 시 일자별 동적 토폴로지 드롭아웃 (Training-Time Day-Wise Node Masking):
+   - 한 환자당 평균 7.8일 샘플이 존재하므로 정적 OMOP 조합 암기(Memorization)를 막기 위해, 학습 미니배치마다
+     샘플별 p ~ Uniform(0, 0.15) 확률로 활성 노드를 무작위 추가 배제하여 일반화 및 결측 대응력 강화.
+
+--------------------------------------------------------------------------------
+[Step 5] 제안 신경망(DynamicOntologyEgoGNN) 순전파 5단계 (src/models/ontology_ego_gnn.py)
+* 총 학습 파라미터: 72,257개 (기존 워치 포함 모델 317,377개 대비 77.2% 경량화, CPU 추론 샘플당 0.08ms)
+* 희소 그래프 경로(forward)와 무동기화 텐서 마스킹 경로(forward_fused)가 오차 < 1e-5로 수학적 동치 구현됨.
+
+  (5-1) 공통 64차원 특징 토큰화:
+        - 중심 CGM 앵커: Linear(100 -> 64) + LayerNorm -> h_cgm^(0)
+        - 연속형 검사 5종: 스칼라 z를 4-기저 [z, 3*tanh(z/3), ReLU(z), ReLU(-z)]로 비선형 확장 후
+          노드 고유 개념 임베딩(concept_emb)과 합산 + LayerNorm -> h_v^(0) (64d)
+        - 이진 병력 8종: 개념 임베딩 + 유병 상태 임베딩 + LayerNorm -> h_v^(0) (64d)
+
+  (5-2) Layer 1 — 임상 인자 간 병태생리 시너지 메시지 패싱 (OMOP <-> OMOP, SynergisticGATv2Conv):
+        - 4-Head GATv2 어텐션(8차원 엣지 타입 속성 포함)으로 이웃 가중치 alpha^(1) 산출.
+        - 선형 변환 + 원소별 곱셈(Hadamard Synergy)으로 비선형 생리 결합 계산.
+        - 이웃이 전부 결측인 고립 활성 노드도 지시함수와 잔차 LayerNorm으로 오염 없이 보존.
+
+  (5-3) Layer 2 — 차수 희석 방지 이중 집계 (OMOP -> CGM, DualEgoAggregationConv):
+        - 중심 CGM 벡터로 변조된 임상 메시지에 대해 (a) Softmax 정규화 집중 요약(m_soft)과
+          (b) 독립 Sigmoid 게이트 누적 부하 합산(m_sum, /sqrt(5) 스케일)을 병렬 계산.
+        - 두 표현을 결합(Linear 128 -> 64 + LayerNorm + GELU)해 m_cgm^(2) 도출 (빈 그래프일 때는 0 마스킹).
+
+  (5-4) 적응형 게이트 잔차 결합 (Adaptive Gated Residual):
+        - gate = sigmoid(W_gate * [h_cgm^(0) || m_cgm^(2)]) 로 당일 혈당 대비 임상 취약성 개입 비중 조절.
+        - h_cgm^out = LayerNorm(h_cgm^(0) + I[활성노드 존재] * gate * Dropout(m_cgm^(2))).
+
+  (5-5) 최종 분류 헤드 (Classifier):
+        - Linear(64 -> 32) -> LayerNorm -> GELU -> Dropout(0.2) -> Linear(32 -> 1) -> 익일 위험 로짓/확률 산출.
+
+--------------------------------------------------------------------------------
+[Step 6] 학습 및 모델 선택 프로토콜 (src/config.py, src/experiments/run_main_study.py)
+1. 손실 함수: 양성 불균형 보정 BCEWithLogitsLoss(pos_weight = Train N_neg / N_pos).
+2. 하이퍼파라미터: AdamW (lr = 8e-4, weight_decay = 5e-4), batch_size = 128, max_epochs = 75, patience = 16.
+3. 조기 종료 기준: 에폭마다 Validation에서 '0.5 * Val Overall AUPRC + 0.5 * Val Incident AUPRC' 복합 점수가
+   최대인 체크포인트 선택 (이진 분류 임계값 또한 Val F1 최대 지점으로만 결정).
+4. 다중 시드 검증: 5개 시드(42, 102, 202, 302, 402) 독립 학습 평균 +- 표준편차 및 5-Seed 앙상블 동시 평가.
+
+--------------------------------------------------------------------------------
+[Step 7] 본 실험 4대 다각도 검증 결과 요약 (docs/02_experimental_results_analysis.md)
+1. 메인 베이스라인 대조 (Test Incident AUPRC 기준, 5-Seed 평균 / Ensemble):
+   - 0_naive_persistence (당일 혈당 관성)       : 0.3727 / 0.3727
+   - 1_cgm_only_mlp (순수 CGM MLP)              : 0.3858 / 0.3898
+   - 3_gbdt_concat (NaN 분기 부스팅 트리)       : 0.4162 / 0.4264
+   - 2a_mlp_concat_mean (평균 대치 평면 MLP)    : 0.4508 / 0.4571
+   - 2b_mlp_concat_mask_ind (+결측 지시자 MLP)  : 0.4520 / 0.4713 (시드 분산 +-0.0189 불안정)
+   - 4a_star_1layer_monolithic (단일노드 스타)  : 0.4536 / 0.4590
+   - 4b_star_1layer_13node (13노드 1-Layer 스타): 0.4573 / 0.4597
+   - 5_proposed_2layer_onto_ego (제안 모델)     : 0.4716 +- 0.0153 / 0.4756 (전체 1위, Overall AUROC 0.9747)
+   * 이전 워치 포함 실험과 동일한 Legacy-80 교집합에서도 기존 모델(0.4212)을 0.4319(Ens 0.4340)로 추월.
+   * 환자 단위 클러스터 쌍체 부트스트랩(B = 2,000)으로 통계적 유의성 검증 완료.
+
+2. 5대 구조 소거 실험 (Ablation Study — 제안 모델 0.4716 대비 변화):
+   - Layer-1 제거 (4b, 1-Layer 13노드 스타) : 0.4573 (-1.43%p 하락) -> 1차 병태생리 상호작용 필수성 입증
+   - 온톨로지 대신 완전연결 Clique (6b)     : 0.4566 (-1.50%p 하락) -> 의학 온톨로지 노이즈 차단 효과 입증
+   - 학습 동적 마스킹 제거 (6c)             : 0.4525 (-1.91%p 하락) -> 정적 프로필 과적합 방지 효과 입증
+   - Dual-Readout 대신 Softmax 단독 (6d)    : 0.4613 (-1.03%p 하락) -> 차수 희석 보정 효과 입증
+   - 미보유 병력 mh=0 노드도 유지 (6a)      : 0.4714 (그래프 크기 약 2배 증가 대비 실익 없음, 자연결측군은 제안 우위)
+
+3. 결측 강건성 스트레스 테스트:
+   - 일별 무작위 추가 결측률 0% -> 20% -> 40% -> 60% 증가 시 MLP Concat(평균 대치) 대비 제안 모델의
+     Ensemble Incident AUPRC 우위가 +1.85%p -> +2.03%p -> +2.21%p -> +2.64%p 로 오히려 확대됨.
+   - 실전 외래 부분 패널 시나리오에서도 P1(고가 호르몬 Insulin/C-peptide 미검사: 0.4679) 및
+     P2(현장 간이 측정 Glucose+BMI+병력만 존재: 0.4308) 모두 전체 모델 중 1위 달성.
+   - 한계 고찰: 병력 전체가 없는 P3, 채혈 전체가 없는 P4처럼 한쪽 축이 100% 전멸한 극단 상황에서는 교차 엣지가
+     형성되지 않으므로, 검사 일부와 병력 일부가 함께 존재하는 일반 외래 환경에서 최적 시너지를 냄을 명시.
+
+4. 2-계층 병태생리 XAI 및 섭동 충실도(Faithfulness) 검증:
+   - Stable 군 대비 Incident(신규 악화) 군에서 Layer-2 당뇨망막병증(mh_pdr) 어텐션 4.0배, 2형당뇨(mh_dm2) 2.1배,
+     신장질환(mh_rnl) 1.6배 급증. Layer-1 상위 경로 역시 hba1c->pdr, rnl->pdr, c_peptide->hba1c/glucose/rnl 순.
+   - 어텐션 1위(Top-1) 노드 제거 시 예측 변화량(0.0737)이 최하위(Bottom-1) 제거 시(0.0133)의 5.5배로 나타나
+     실제 모델 판단 근거와 일치함을 증명하고 결과를 xai_summary_triples.ttl 로 표준 직렬화.
+
+--------------------------------------------------------------------------------
+[Step 8] 추가 혈당 표현 및 파운데이션 백본 대조 실험 (Exp 1 ~ Exp 3)
+* 원본 결과 무수정(Zero-Touch) 원칙 하에 100% 동일한 분할·5-Seed·평가 프로토콜로 검증 (run_cgm_backbone_ablation.py)
+
+1. Exp 1 (당일 수작업 통계 4종 제거, 순수 CGM-JEPA 96d -> 64d + 온톨로지 그래프):
+   - 5-Seed 0.4655, Ensemble 0.4784 달성 (원본과 쌍체 부트스트랩 유의차 없음, p = 0.5225).
+   - 결론: 수작업 통계량 덕분이 아니라 'CGM-JEPA + 온톨로지 그래프' 자체가 핵심 동력임을 증명.
+     단, 시드 안정성(+-0.0153)과 전체 AUPRC(0.9158) 면에서 통계 4종을 함께 포함한 원본 구성이 가장 균형 잡힌 최적안.
+2. Exp 2 (OMOP 임상 그래프 완전 제거, 순수 혈당 상한선 측정):
+   - 제안 모델과 동일한 앵커-분류기 구조(EgoAnchor-NoOMOP)를 써도 OMOP 없이는 0.4047(Ens 0.4030)에 그침.
+   - 결론: 2-Layer OMOP 온톨로지 그래프가 최소 +6.69%p ~ +8.54%p (p < 0.0005)의 필수 이득을 제공함을 확정.
+3. Exp 3 (범용 시계열 FM 'MantisV2 256d -> 64d' 백본 교체 대조):
+   - 상대적 파형 위주로 정규화하는 범용 MantisV2는 절대 혈당 수치(70~180 mg/dL) 경계 정보가 희석되어
+     0.3464(Ens 0.3539)로 급락 -> 도메인 특화 CGM-JEPA의 압도적 우위(+12.44%p, p = 0.0060) 실증.
+
+
+================================================================================
+Part 3. 타 헬스케어 계열 유사 프레임워크 비교 & 추천 공부 순서
+================================================================================
+
+[헬스케어 전반 내 구성요소별 인접 선행연구 매핑]
+1. 온톨로지 제약 환자별 유도 서브그래프:
+   - GraphCare (ICLR 2024), MedPath (WWW 2021), SeqCare (WWW 2023), P-NET (Nature 2021), GCT (AAAI 2020), MEDS-OWL
+   - 차이점: 기존 연구는 정적 진단/유전자 코드 위주이나, 본 연구는 연속 생체신호 FM 앵커와 결합한 일별 가변 에고그래프.
+2. 생체신호/영상 FM + 불완전 EHR 무대치·게이트 융합:
+   - 심장학 ECGFounder + EHR 급성 부정맥 예측(2024~2025), HEALNet (NeurIPS 2024), DrFuse (AAAI 2024), MUSE (ICLR 2024)
+   - 차이점: 기존 ECG+EHR은 평면 MLP/트리 결합에 머물고 MUSE는 환자-모달리티 이분 그래프이나, 본 연구는 환자 내부의
+     임상 인자 간 2-Layer 병태생리 온톨로지 상호작용을 수행함.
+3. 곱셈형(Hadamard) 시너지 메시지 패싱:
+   - KGAT (KDD 2019), MUFFIN (Bioinformatics 2021) 등 약물-약물 시너지(DDI) Bi-Interaction GNN 계열
+   - 차이점: 약물 상호작용 수식을 내분비 호르몬·신장 기능 간 생리 결합(Insulin x Glucose, RNL x C-peptide)에 이식.
+4. 가변 서브그래프 차수 희석 보정(Dual-Readout):
+   - CPA (Cardinality Preserved Attention, Zhang & Xie, IJCAI 2020), SubGNN (NeurIPS 2020), GIN (ICLR 2019)
+   - 차이점: 다중이환(Multimorbidity) 임상 서브그래프에서의 유병 부하 희석 현상을 규명하고 결측 불변 Sigmoid 합산과 결합.
+
+[추천 3단계 공부 루트]
+- 1단계 (GNN 기초): Message Passing 원리 -> GAT / GATv2 어텐션 가중치 계산 수식 익히기
+- 2단계 (집계 이론): GIN 및 CPA 논문 개념을 통해 '왜 Softmax(평균)는 이웃 개수를 잃어버리고 Sum/Sigmoid 합산이
+                     복합 질환 개수를 보존하는지' 직관 잡기
+- 3단계 (코드 대조): docs/01_architecture_and_principles.md 를 옆에 두고 src/models/ontology_ego_gnn.py 의
+                     ClinicalNodeTokenizer -> SynergisticGATv2Conv -> DualEgoAggregationConv -> forward 순으로 읽기
+================================================================================
